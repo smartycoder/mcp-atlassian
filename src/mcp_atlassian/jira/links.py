@@ -73,8 +73,12 @@ class LinksMixin(JiraClient):
             data: A dictionary containing the link data with the following structure:
                 {
                     "type": {"name": "Duplicate" },  # Link type name (e.g., "Duplicate", "Blocks", "Relates to")
-                    "inwardIssue": { "key": "ISSUE-1"},  # The issue that is the source of the link
-                    "outwardIssue": {"key": "ISSUE-2"},  # The issue that is the target of the link
+                    # Source: reads the type's outward description
+                    # (for "Blocks": ISSUE-1 blocks ISSUE-2)
+                    "inwardIssue": { "key": "ISSUE-1"},
+                    # Target: reads the type's inward description
+                    # (for "Blocks": ISSUE-2 is blocked by ISSUE-1)
+                    "outwardIssue": {"key": "ISSUE-2"},
                     "comment": {  # Optional comment to add to the link
                         "body": "Linked related issue!",
                         "visibility": {  # Optional visibility settings
