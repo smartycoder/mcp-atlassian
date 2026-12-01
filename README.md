@@ -815,7 +815,7 @@ Here's a complete example of setting up multi-user authentication with streamabl
 
 </details>
 
-*Tool only available on Jira Cloud
+*Tool only available on Jira Cloud (on Server/Data Center use `jira_search` with `expand="changelog"`)
 
 </details>
 

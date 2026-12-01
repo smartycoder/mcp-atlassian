@@ -1263,7 +1263,7 @@ class TestRealToolValidation:
             "issue_type": "Task",
         }
         issue1_content: Sequence[TextContent] = await call_tool(
-            api_validation_client, "jira/create_issue", issue1_args
+            api_validation_client, "jira_create_issue", issue1_args
         )
         assert issue1_content and isinstance(issue1_content[0], TextContent)
         issue1_data = json.loads(issue1_content[0].text)
@@ -1276,7 +1276,7 @@ class TestRealToolValidation:
             "issue_type": "Task",
         }
         issue2_content: Sequence[TextContent] = await call_tool(
-            api_validation_client, "jira/create_issue", issue2_args
+            api_validation_client, "jira_create_issue", issue2_args
         )
         assert issue2_content and isinstance(issue2_content[0], TextContent)
         issue2_data = json.loads(issue2_content[0].text)
@@ -1284,7 +1284,7 @@ class TestRealToolValidation:
 
         try:
             link_types_content: Sequence[TextContent] = await call_tool(
-                api_validation_client, "jira/get_link_types", {}
+                api_validation_client, "jira_get_link_types", {}
             )
             assert link_types_content and isinstance(link_types_content[0], TextContent)
             link_types = json.loads(link_types_content[0].text)
@@ -1301,12 +1301,14 @@ class TestRealToolValidation:
 
             link_args = {
                 "link_type": link_type_name,
-                "inward_issue_key": issue1_key,
-                "outward_issue_key": issue2_key,
+                # issue1 is the source, so on issue1 the link points at issue2
+                # as its outward issue (looked up below).
+                "blocker_issue_key": issue1_key,
+                "blocked_issue_key": issue2_key,
                 "comment": f"Test link created by API validation test {test_id}",
             }
             link_content: Sequence[TextContent] = await call_tool(
-                api_validation_client, "jira/create_issue_link", link_args
+                api_validation_client, "jira_create_issue_link", link_args
             )
 
             assert link_content and isinstance(link_content[0], TextContent)
@@ -1315,24 +1317,26 @@ class TestRealToolValidation:
 
             issue_content: Sequence[TextContent] = await call_tool(
                 api_validation_client,
-                "jira/get_issue",
+                "jira_get_issue",
                 {"issue_key": issue1_key, "fields": "issuelinks"},
             )
             assert issue_content and isinstance(issue_content[0], TextContent)
             issue_data = json.loads(issue_content[0].text)
 
+            # jira_get_issue returns links in simplified form (outward_issue).
             link_id = None
             if "issuelinks" in issue_data:
                 for link in issue_data["issuelinks"]:
-                    if link.get("outwardIssue", {}).get("key") == issue2_key:
+                    if link.get("outward_issue", {}).get("key") == issue2_key:
                         link_id = link.get("id")
                         break
+            assert link_id, f"link to {issue2_key} not found on {issue1_key}"
 
-            # If we found a link ID, test removing it
+            # Test removing the link
             if link_id:
                 remove_args = {"link_id": link_id}
                 remove_content: Sequence[TextContent] = await call_tool(
-                    api_validation_client, "jira/remove_issue_link", remove_args
+                    api_validation_client, "jira_remove_issue_link", remove_args
                 )
 
                 assert remove_content and isinstance(remove_content[0], TextContent)
@@ -1342,11 +1346,115 @@ class TestRealToolValidation:
 
         finally:
             await call_tool(
-                api_validation_client, "jira/delete_issue", {"issue_key": issue1_key}
+                api_validation_client, "jira_delete_issue", {"issue_key": issue1_key}
             )
             await call_tool(
-                api_validation_client, "jira/delete_issue", {"issue_key": issue2_key}
+                api_validation_client, "jira_delete_issue", {"issue_key": issue2_key}
             )
+
+    @pytest.mark.anyio
+    async def test_jira_create_issue_link_blocks_direction(
+        self, use_real_jira_data: bool, test_project_key: str, api_validation_client
+    ) -> None:
+        """A Blocks link created as blocker A, blocked B reads 'A blocks B' in Jira.
+
+        Checks the link structure and Jira's changelog on both issues, for the
+        new parameter names and for the deprecated inward/outward aliases.
+        """
+        if not use_real_jira_data:
+            pytest.skip("Real Jira data testing is disabled")
+        # Built here, not via the jira_client fixture, so the test skips cleanly
+        # when no Jira environment is configured.
+        jira = JiraFetcher(config=JiraConfig.from_env())
+        if not any(lt.name == "Blocks" for lt in jira.get_issue_link_types()):
+            pytest.skip("No 'Blocks' link type on this Jira instance")
+
+        def blocks_links(key: str, other: str) -> list[dict]:
+            """Return the Blocks links on `key` that point at `other`."""
+            raw = jira.jira.issue(key, fields="issuelinks")
+            return [
+                link
+                for link in raw["fields"].get("issuelinks", [])
+                if link["type"]["name"] == "Blocks"
+                and other
+                in (
+                    link.get("inwardIssue", {}).get("key"),
+                    link.get("outwardIssue", {}).get("key"),
+                )
+            ]
+
+        def link_texts(key: str) -> list[str]:
+            """Return the 'Link' sentences in the issue's changelog."""
+            raw = jira.jira.issue(key, expand="changelog")
+            return [
+                item.get("toString") or ""
+                for history in raw["changelog"]["histories"]
+                for item in history["items"]
+                if item["field"] == "Link"
+            ]
+
+        async def assert_a_blocks_b(args: dict, a: str, b: str) -> None:
+            on_a_text, on_b_text = (
+                f"This issue blocks {b}",
+                f"This issue is blocked by {a}",
+            )
+            # Count first: both rounds use the same issues and history only grows.
+            before_a = link_texts(a).count(on_a_text)
+            before_b = link_texts(b).count(on_b_text)
+            await call_tool(
+                api_validation_client,
+                "jira_create_issue_link",
+                {"link_type": "Blocks", **args},
+            )
+            on_a, on_b = blocks_links(a, b), blocks_links(b, a)
+            assert [link.get("outwardIssue", {}).get("key") for link in on_a] == [b], (
+                "link written reversed or missing on the blocker"
+            )
+            assert [link.get("inwardIssue", {}).get("key") for link in on_b] == [a], (
+                "link written reversed or missing on the blocked issue"
+            )
+            assert link_texts(a).count(on_a_text) == before_a + 1
+            assert link_texts(b).count(on_b_text) == before_b + 1
+            jira.remove_issue_link(on_a[0]["id"])
+
+        test_id = str(uuid.uuid4())[:8]
+        created: list[str] = []
+        try:
+            for role in ("Blocker", "Blocked"):
+                issue = jira.create_issue(
+                    project_key=test_project_key,
+                    summary=f"Link direction test {role} {test_id}",
+                    description="Probe issue for the Blocks link direction test",
+                    issue_type="Task",
+                )
+                created.append(issue.key)
+            a, b = created
+
+            await assert_a_blocks_b(
+                {"blocker_issue_key": a, "blocked_issue_key": b}, a, b
+            )
+            await assert_a_blocks_b(
+                {"inward_issue_key": b, "outward_issue_key": a}, a, b
+            )
+            assert blocks_links(a, b) == []
+        finally:
+            # Each cleanup step is guarded on its own so one failure cannot
+            # leave the other probe links or issues behind.
+            try:
+                leftover = blocks_links(*created) if len(created) == 2 else []
+            except Exception as e:  # noqa: BLE001 - cleanup must go on
+                print(f"Failed to list probe links: {e}")
+                leftover = []
+            for link in leftover:
+                try:
+                    jira.remove_issue_link(link["id"])
+                except Exception as e:  # noqa: BLE001 - cleanup must go on
+                    print(f"Failed to remove probe link {link['id']}: {e}")
+            for key in created:
+                try:
+                    jira.delete_issue(key)
+                except Exception as e:  # noqa: BLE001 - cleanup must go on
+                    print(f"Failed to delete probe issue {key}: {e}")
 
 
 @pytest.mark.anyio

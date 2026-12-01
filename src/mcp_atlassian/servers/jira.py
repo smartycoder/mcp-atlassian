@@ -5,6 +5,7 @@ import logging
 from typing import Annotated, Any
 
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
 from pydantic import Field
 from requests.exceptions import HTTPError
 
@@ -862,6 +863,9 @@ async def batch_get_changelogs(
 ) -> str:
     """Get changelogs for multiple Jira issues (Cloud only).
 
+    Not available on Jira Server/Data Center: use jira_search with
+    expand='changelog' instead.
+
     Args:
         ctx: The FastMCP context.
         issue_ids_or_keys: List of issue IDs or keys.
@@ -872,14 +876,16 @@ async def batch_get_changelogs(
         JSON string representing a list of issues with their changelogs.
 
     Raises:
-        NotImplementedError: If run on Jira Server/Data Center.
+        ToolError: If run on Jira Server/Data Center.
         ValueError: If Jira client is unavailable.
     """
     jira = await get_jira_fetcher(ctx)
-    # Ensure this runs only on Cloud, as per original function docstring
+    # Ensure this runs only on Cloud, as per original function docstring.
+    # ToolError, because FastMCP hides the text of any other exception.
     if not jira.config.is_cloud:
-        raise NotImplementedError(
-            "Batch get issue changelogs is only available on Jira Cloud."
+        raise ToolError(
+            "Batch get issue changelogs is only available on Jira Cloud. "
+            "On Server/Data Center use jira_search with expand='changelog'."
         )
 
     # Call the underlying method
@@ -1249,6 +1255,33 @@ async def link_to_epic(
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
+def _pick_link_side(
+    key: str | None, alias: str | None, key_name: str, alias_name: str
+) -> str | None:
+    """Return the issue key given under a parameter or its deprecated alias.
+
+    Args:
+        key: Value of the current parameter.
+        alias: Value of its deprecated alias.
+        key_name: Name of the current parameter, for the error message.
+        alias_name: Name of the deprecated alias, for the error message.
+
+    Returns:
+        The trimmed issue key, or None if neither was given.
+
+    Raises:
+        ToolError: If both are given with different issue keys.
+    """
+    key = (key or "").strip() or None
+    alias = (alias or "").strip() or None
+    if key and alias and key.upper() != alias.upper():
+        raise ToolError(
+            f"{key_name}={key} conflicts with {alias_name}={alias}; "
+            f"pass only {key_name}."
+        )
+    return key or alias
+
+
 @jira_mcp.tool(tags={"jira", "write"})
 @check_write_access
 async def create_issue_link(
@@ -1256,15 +1289,53 @@ async def create_issue_link(
     link_type: Annotated[
         str,
         Field(
-            description="The type of link to create (e.g., 'Duplicate', 'Blocks', 'Relates to')"
+            description=(
+                "The type of link to create (e.g., 'Blocks', 'Relates'). "
+                "See jira_get_link_types."
+            )
         ),
     ],
+    blocker_issue_key: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The issue that blocks (e.g., 'PROJ-123'): Jira shows "
+                "'blocks <blocked issue>' on it. For other link types, the issue "
+                "on the type's outward side (e.g., the one that 'duplicates')."
+            )
+        ),
+    ] = None,
+    blocked_issue_key: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The issue that is blocked (e.g., 'PROJ-456'): Jira shows "
+                "'is blocked by <blocker issue>' on it. For other link types, the "
+                "issue on the type's inward side (e.g., the one that "
+                "'is duplicated by')."
+            )
+        ),
+    ] = None,
     inward_issue_key: Annotated[
-        str, Field(description="The key of the inward issue (e.g., 'PROJ-123')")
-    ],
+        str | None,
+        Field(
+            description=(
+                "Deprecated alias of blocked_issue_key: the issue that is blocked "
+                "('is blocked by' side). Not the same as the REST field "
+                "inwardIssue or the inward_issue key in jira_get_issue results."
+            )
+        ),
+    ] = None,
     outward_issue_key: Annotated[
-        str, Field(description="The key of the outward issue (e.g., 'PROJ-456')")
-    ],
+        str | None,
+        Field(
+            description=(
+                "Deprecated alias of blocker_issue_key: the issue that blocks "
+                "('blocks' side). Not the same as the REST field outwardIssue or "
+                "the outward_issue key in jira_get_issue results."
+            )
+        ),
+    ] = None,
     comment: Annotated[
         str | None, Field(description="(Optional) Comment to add to the link")
     ] = None,
@@ -1278,30 +1349,71 @@ async def create_issue_link(
 ) -> str:
     """Create a link between two Jira issues.
 
+    For 'Blocks', blocker_issue_key blocks blocked_issue_key: Jira shows
+    'blocks <blocked>' on the blocker and 'is blocked by <blocker>' on the
+    blocked issue. Other link types use the same two sides: blocker_issue_key
+    takes the type's outward description, blocked_issue_key the inward one.
+
     Args:
         ctx: The FastMCP context.
         link_type: The type of link (e.g., 'Blocks').
-        inward_issue_key: The key of the source issue.
-        outward_issue_key: The key of the target issue.
+        blocker_issue_key: The issue that blocks (outward side).
+        blocked_issue_key: The issue that is blocked (inward side).
+        inward_issue_key: Deprecated alias of blocked_issue_key.
+        outward_issue_key: Deprecated alias of blocker_issue_key.
         comment: Optional comment text.
         comment_visibility: Optional dictionary for comment visibility.
 
     Returns:
-        JSON string indicating success or failure.
+        JSON string with the created relation (blocker_issue, blocked_issue) and,
+        when a deprecated parameter was used, a warning.
 
     Raises:
-        ValueError: If required fields are missing, invalid input, in read-only mode, or Jira client unavailable.
+        ToolError: If link_type or a side is missing, a parameter conflicts
+            with its alias, both sides are the same issue, or creating the link
+            fails in Jira.
+        ValueError: If in read-only mode or Jira client unavailable.
     """
-    jira = await get_jira_fetcher(ctx)
-    if not all([link_type, inward_issue_key, outward_issue_key]):
-        raise ValueError(
-            "link_type, inward_issue_key, and outward_issue_key are required."
+    link_type = (link_type or "").strip()
+    if not link_type:
+        raise ToolError("link_type is required.")
+    blocker = _pick_link_side(
+        blocker_issue_key, outward_issue_key, "blocker_issue_key", "outward_issue_key"
+    )
+    blocked = _pick_link_side(
+        blocked_issue_key, inward_issue_key, "blocked_issue_key", "inward_issue_key"
+    )
+    missing = [
+        name
+        for name, value in (
+            ("blocker_issue_key (deprecated alias: outward_issue_key)", blocker),
+            ("blocked_issue_key (deprecated alias: inward_issue_key)", blocked),
         )
+        if not value
+    ]
+    if missing or not blocker or not blocked:
+        raise ToolError(f"Missing {' and '.join(missing)}.")
+    if blocker.upper() == blocked.upper():
+        raise ToolError(
+            "blocker_issue_key and blocked_issue_key must be different issues."
+        )
+    legacy = [
+        name
+        for name, value in (
+            ("inward_issue_key", inward_issue_key),
+            ("outward_issue_key", outward_issue_key),
+        )
+        if (value or "").strip()
+    ]
 
-    link_data = {
+    jira = await get_jira_fetcher(ctx)
+    # Jira's POST /issueLink makes inwardIssue the source of the link: it reads
+    # the type's outward description ("inwardIssue blocks outwardIssue").
+    # Verified on Jira Server/DC via the issue changelog; do not swap these.
+    link_data: dict[str, Any] = {
         "type": {"name": link_type},
-        "inwardIssue": {"key": inward_issue_key},
-        "outwardIssue": {"key": outward_issue_key},
+        "inwardIssue": {"key": blocker},
+        "outwardIssue": {"key": blocked},
     }
 
     if comment:
@@ -1313,7 +1425,36 @@ async def create_issue_link(
                 logger.warning("Invalid comment_visibility dictionary structure.")
         link_data["comment"] = comment_obj
 
-    result = jira.create_issue_link(link_data)
+    # The mixin raises on every failure, so reaching the next line means success.
+    # Re-raised as ToolError so the caller sees the reason, not FastMCP's
+    # generic "Error calling tool".
+    try:
+        jira.create_issue_link(link_data)
+    except Exception as e:
+        raise ToolError(
+            f"Creating the link failed: {e}. If this was a timeout, check "
+            "whether the link exists before retrying."
+        ) from e
+    result: dict[str, Any] = {
+        "success": True,
+        "message": (
+            f"Created '{link_type}' link: {blocker} (outward side, e.g. 'blocks') "
+            f"-> {blocked} (inward side, e.g. 'is blocked by')."
+        ),
+        "link_type": link_type,
+        "blocker_issue": blocker,
+        "blocked_issue": blocked,
+    }
+    if legacy:
+        warning = (
+            f"Deprecated parameter(s) used: {', '.join(legacy)}. "
+            "For every link type, inward_issue_key is now the issue on the "
+            "type's inward side (for Blocks: the blocked issue) and "
+            "outward_issue_key the outward side (the blocker); earlier versions "
+            "did the reverse. Use blocker_issue_key and blocked_issue_key."
+        )
+        logger.warning("create_issue_link: %s", warning)
+        result["warning"] = warning
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 

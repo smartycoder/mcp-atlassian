@@ -1211,3 +1211,264 @@ async def test_batch_create_versions_empty(jira_client, mock_jira_fetcher):
     )
     content = json.loads(response[0].text)
     assert content == []
+
+
+# --- jira_create_issue_link: which side blocks -------------------------------
+# Jira's POST /issueLink makes the payload's inwardIssue the blocker (it reads
+# "blocks"), verified against Jira's changelog. These tests pin that mapping.
+
+
+@pytest.fixture
+async def link_client(test_jira_mcp, mock_jira_fetcher):
+    """Client that patches only get_jira_fetcher.
+
+    The shared jira_client fixture also patches
+    servers.dependencies.get_http_request, which no longer exists.
+    """
+    with patch(
+        "src.mcp_atlassian.servers.jira.get_jira_fetcher",
+        AsyncMock(return_value=mock_jira_fetcher),
+    ):
+        async with Client(transport=FastMCPTransport(test_jira_mcp)) as client:
+            yield client
+
+
+BLOCKS_A1_B2 = {
+    "type": {"name": "Blocks"},
+    "inwardIssue": {"key": "A-1"},
+    "outwardIssue": {"key": "B-2"},
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("args", "expected_payload", "warns"),
+    [
+        ({"blocker_issue_key": "A-1", "blocked_issue_key": "B-2"}, BLOCKS_A1_B2, False),
+        ({"inward_issue_key": "B-2", "outward_issue_key": "A-1"}, BLOCKS_A1_B2, True),
+        ({"blocker_issue_key": "A-1", "inward_issue_key": "B-2"}, BLOCKS_A1_B2, True),
+        ({"outward_issue_key": "A-1", "blocked_issue_key": "B-2"}, BLOCKS_A1_B2, True),
+        (
+            {
+                "blocker_issue_key": "A-1",
+                "outward_issue_key": "a-1",
+                "blocked_issue_key": "B-2",
+                "inward_issue_key": "B-2",
+            },
+            BLOCKS_A1_B2,
+            True,
+        ),
+        (
+            {
+                "link_type": "Relates",
+                "inward_issue_key": "B-2",
+                "outward_issue_key": "A-1",
+            },
+            {**BLOCKS_A1_B2, "type": {"name": "Relates"}},
+            True,
+        ),
+        (
+            {
+                "link_type": "Duplicate",
+                "inward_issue_key": "B-2",
+                "outward_issue_key": "A-1",
+            },
+            {**BLOCKS_A1_B2, "type": {"name": "Duplicate"}},
+            True,
+        ),
+    ],
+    ids=[
+        "new-names",
+        "legacy-names",
+        "blocker+inward",
+        "outward+blocked",
+        "all-four",
+        "relates-legacy",
+        "duplicate-legacy",
+    ],
+)
+async def test_create_issue_link_payload(
+    link_client, mock_jira_fetcher, args, expected_payload, warns
+):
+    """Every way of naming the sides sends blocker as inwardIssue."""
+    mock_jira_fetcher.create_issue_link.return_value = {"success": True}
+    response = await link_client.call_tool(
+        "jira_create_issue_link", {"link_type": "Blocks", **args}
+    )
+    mock_jira_fetcher.create_issue_link.assert_called_once_with(expected_payload)
+    content = json.loads(response[0].text)
+    assert content["success"] is True
+    assert content["blocker_issue"] == "A-1"
+    assert content["blocked_issue"] == "B-2"
+    assert ("warning" in content) is warns
+    if warns:
+        assert "Deprecated" in content["warning"]
+        used = content["warning"].split(". ")[0]
+        for name in ("inward_issue_key", "outward_issue_key"):
+            assert (name in used) is (name in args)
+
+
+@pytest.mark.anyio
+async def test_create_issue_link_with_comment(link_client, mock_jira_fetcher):
+    """The comment and its visibility are sent with the link."""
+    mock_jira_fetcher.create_issue_link.return_value = {"success": True}
+    await link_client.call_tool(
+        "jira_create_issue_link",
+        {
+            "link_type": "Blocks",
+            "blocker_issue_key": "A-1",
+            "blocked_issue_key": "B-2",
+            "comment": "Needs A first",
+            "comment_visibility": {"type": "group", "value": "jira-users"},
+        },
+    )
+    payload = mock_jira_fetcher.create_issue_link.call_args.args[0]
+    assert payload["comment"] == {
+        "body": "Needs A first",
+        "visibility": {"type": "group", "value": "jira-users"},
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("args", "expected_text"),
+    [
+        (
+            {
+                "blocker_issue_key": "A-1",
+                "outward_issue_key": "C-3",
+                "blocked_issue_key": "B-2",
+            },
+            ["blocker_issue_key=A-1", "outward_issue_key=C-3"],
+        ),
+        (
+            {
+                "blocker_issue_key": "A-1",
+                "blocked_issue_key": "B-2",
+                "inward_issue_key": "C-3",
+            },
+            ["blocked_issue_key=B-2", "inward_issue_key=C-3"],
+        ),
+        ({"blocker_issue_key": "A-1"}, ["Missing blocked_issue_key"]),
+        (
+            {"blocker_issue_key": "A-1", "blocked_issue_key": "  "},
+            ["Missing blocked_issue_key (deprecated alias: inward_issue_key)"],
+        ),
+        (
+            {"inward_issue_key": "B-2"},
+            ["Missing blocker_issue_key (deprecated alias: outward_issue_key)"],
+        ),
+        ({"blocked_issue_key": "B-2"}, ["Missing blocker_issue_key"]),
+        ({}, ["blocker_issue_key", "blocked_issue_key"]),
+        (
+            {"link_type": "", "blocker_issue_key": "A-1", "blocked_issue_key": "B-2"},
+            ["link_type is required"],
+        ),
+        (
+            {"blocker_issue_key": "A-1", "blocked_issue_key": "a-1"},
+            ["must be different issues"],
+        ),
+    ],
+    ids=[
+        "blocker-conflict",
+        "blocked-conflict",
+        "no-blocked",
+        "blank-blocked",
+        "only-legacy-inward",
+        "no-blocker",
+        "no-sides",
+        "empty-type",
+        "self-link",
+    ],
+)
+async def test_create_issue_link_rejected(
+    link_client, mock_jira_fetcher, args, expected_text
+):
+    """Invalid sides are rejected with a readable message and nothing is sent."""
+    with pytest.raises(ToolError) as excinfo:
+        await link_client.call_tool(
+            "jira_create_issue_link", {"link_type": "Blocks", **args}
+        )
+    for text in expected_text:
+        assert text in str(excinfo.value)
+    mock_jira_fetcher.create_issue_link.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_create_issue_link_schema_names_sides(link_client):
+    """The tool schema says which side blocks and marks the old names deprecated."""
+    tools = {tool.name: tool for tool in await link_client.list_tools()}
+    tool = tools["jira_create_issue_link"]
+    props = tool.inputSchema["properties"]
+    assert tool.inputSchema["required"] == ["link_type"]
+    assert "blocks" in props["blocker_issue_key"]["description"]
+    assert "is blocked by" in props["blocked_issue_key"]["description"]
+    assert props["inward_issue_key"]["description"].startswith("Deprecated")
+    assert props["outward_issue_key"]["description"].startswith("Deprecated")
+    assert "blocks" in tool.description
+    assert "is blocked by" in tool.description
+
+
+@pytest.mark.anyio
+async def test_batch_get_changelogs_server_points_to_search(
+    link_client, mock_jira_fetcher
+):
+    """On Server/Data Center the error names the jira_search workaround."""
+    mock_jira_fetcher.config.is_cloud = False
+    with pytest.raises(ToolError) as excinfo:
+        await link_client.call_tool(
+            "jira_batch_get_changelogs", {"issue_ids_or_keys": ["A-1"]}
+        )
+    assert "jira_search" in str(excinfo.value)
+    assert "expand='changelog'" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_create_issue_link_trims_keys(link_client, mock_jira_fetcher):
+    """Whitespace around keys and link type is not sent to Jira."""
+    mock_jira_fetcher.create_issue_link.return_value = {"success": True}
+    await link_client.call_tool(
+        "jira_create_issue_link",
+        {
+            "link_type": " Blocks ",
+            "blocker_issue_key": " A-1",
+            "outward_issue_key": "a-1 ",
+            "blocked_issue_key": "B-2 ",
+        },
+    )
+    mock_jira_fetcher.create_issue_link.assert_called_once_with(BLOCKS_A1_B2)
+
+
+@pytest.mark.anyio
+async def test_create_issue_link_jira_error_is_readable(link_client, mock_jira_fetcher):
+    """A failure from Jira reaches the caller with its reason."""
+    mock_jira_fetcher.create_issue_link.side_effect = Exception("Issue Does Not Exist")
+    with pytest.raises(ToolError) as excinfo:
+        await link_client.call_tool(
+            "jira_create_issue_link",
+            {
+                "link_type": "Blocks",
+                "blocker_issue_key": "A-1",
+                "blocked_issue_key": "B-2",
+            },
+        )
+    assert "Creating the link failed: Issue Does Not Exist" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_create_issue_link_blank_legacy_no_warning(
+    link_client, mock_jira_fetcher
+):
+    """A blank deprecated parameter is ignored and does not trigger the warning."""
+    mock_jira_fetcher.create_issue_link.return_value = {"success": True}
+    response = await link_client.call_tool(
+        "jira_create_issue_link",
+        {
+            "link_type": "Blocks",
+            "blocker_issue_key": "A-1",
+            "blocked_issue_key": "B-2",
+            "inward_issue_key": "  ",
+        },
+    )
+    mock_jira_fetcher.create_issue_link.assert_called_once_with(BLOCKS_A1_B2)
+    assert "warning" not in json.loads(response[0].text)
